@@ -80,7 +80,8 @@ def europepmc_lookup(pmid=None, pmcid=None, doi=None):
         return None
     url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
     try:
-        r = requests.get(url, params={"query": query, "format": "json"}, headers=HEADERS, timeout=20)
+        r = requests.get(url, params={"query": query, "format": "json", "resultType": "core"},
+                          headers=HEADERS, timeout=20)
         if r.status_code == 200:
             results = r.json().get("resultList", {}).get("result", [])
             if results:
@@ -90,8 +91,17 @@ def europepmc_lookup(pmid=None, pmcid=None, doi=None):
     return None
 
 
-def europepmc_pdf_url(pmcid):
-    return f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmcid}&blobtype=pdf"
+def europepmc_fulltext_xml(pmcid):
+    # Per https://europepmc.org/RestfulWebService — fullTextXML is only available
+    # for the Open Access subset, via the source/id path (source PMC for PMCIDs).
+    url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/{pmcid}/fullTextXML"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=30)
+        if r.status_code == 200 and r.content.strip().startswith(b"<"):
+            return r.content
+    except Exception:
+        pass
+    return None
 
 
 def pmc_oa_tar_url(pmcid):
@@ -179,7 +189,8 @@ def download_from_tar_gz(url):
 # ---------- Pipeline ----------
 def process_id(raw_id, email):
     result = {"input": raw_id, "pmid": None, "pmcid": None, "doi": None,
-              "title": None, "source": None, "status": "Not found", "pdf_bytes": None}
+              "title": None, "source": None, "status": "Not found",
+              "pdf_bytes": None, "file_ext": "pdf", "is_oa": None}
 
     id_type, value = classify_id(raw_id)
     if id_type == "pmid":
@@ -197,51 +208,60 @@ def process_id(raw_id, email):
         result["pmcid"] = result["pmcid"] or rec.get("pmcid")
         result["doi"] = result["doi"] or rec.get("doi")
 
+    # Europe PMC RESTful API (search module) — metadata + isOpenAccess flag.
+    # Per europepmc.org/developers, full text (any protocol) is only available
+    # for the ~3.2M-article Open Access subset, not the full 6.4M full-text set.
     epmc = europepmc_lookup(pmid=result["pmid"], pmcid=result["pmcid"], doi=result["doi"])
     if epmc:
         result["title"] = epmc.get("title")
         result["pmid"] = result["pmid"] or epmc.get("pmid")
         result["pmcid"] = result["pmcid"] or epmc.get("pmcid")
         result["doi"] = result["doi"] or epmc.get("doi")
+        result["is_oa"] = epmc.get("isOpenAccess") == "Y"
 
-    if result["pmcid"]:
-        pdf = download_pdf_bytes(europepmc_pdf_url(result["pmcid"]))
-        if pdf:
-            result.update(source="Europe PMC", status="Downloaded", pdf_bytes=pdf)
-            return result
-
+    # 1. PMC OA Service (NCBI FTP OA package) — real PDF, only for OA subset.
     if result["pmcid"]:
         tar_url = pmc_oa_tar_url(result["pmcid"])
         if tar_url:
             pdf = download_from_tar_gz(tar_url)
             if pdf:
-                result.update(source="PMC OA", status="Downloaded", pdf_bytes=pdf)
+                result.update(source="PMC OA", status="Downloaded", pdf_bytes=pdf, file_ext="pdf")
                 return result
 
+    # 2. OpenAlex — real PDF.
     if result["doi"]:
         url = openalex_pdf_url(result["doi"])
         if url:
             pdf = download_pdf_bytes(url)
             if pdf:
-                result.update(source="OpenAlex", status="Downloaded", pdf_bytes=pdf)
+                result.update(source="OpenAlex", status="Downloaded", pdf_bytes=pdf, file_ext="pdf")
                 return result
 
+    # 3. Unpaywall — real PDF.
     if result["doi"] and email:
         url = unpaywall_pdf_url(result["doi"], email)
         if url:
             pdf = download_pdf_bytes(url)
             if pdf:
-                result.update(source="Unpaywall", status="Downloaded", pdf_bytes=pdf)
+                result.update(source="Unpaywall", status="Downloaded", pdf_bytes=pdf, file_ext="pdf")
                 return result
 
-    result["status"] = "No OA PDF found"
+    # 4. Europe PMC RESTful API fullTextXML — last resort, XML not PDF, and
+    # only attempted when Europe PMC itself flags the article as Open Access.
+    if result["pmcid"] and result["is_oa"] is not False:
+        xml = europepmc_fulltext_xml(result["pmcid"])
+        if xml:
+            result.update(source="Europe PMC (XML)", status="Downloaded", pdf_bytes=xml, file_ext="xml")
+            return result
+
+    result["status"] = "No OA content found"
     return result
 
 
 # ---------- UI ----------
 st.title("Open Access Article Downloader")
 st.caption("Paste PubMed IDs, PMCIDs, or DOIs (one per line or comma-separated). "
-           "Sources tried in order: Europe PMC → PMC OA → OpenAlex → Unpaywall.")
+           "Sources tried in order: PMC OA → OpenAlex → Unpaywall → Europe PMC (fullTextXML, OA subset only).")
 
 with st.sidebar:
     email = st.text_input("Email (required by Unpaywall)", value="")
@@ -310,17 +330,18 @@ if st.session_state.results:
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for r in ok:
                 safe_name = (r["doi"] or r["pmcid"] or r["pmid"] or r["input"]).replace("/", "_")
-                zf.writestr(f"{safe_name}.pdf", r["pdf_bytes"])
+                zf.writestr(f"{safe_name}.{r['file_ext']}", r["pdf_bytes"])
         zip_buf.seek(0)
         st.download_button("Download all as ZIP", data=zip_buf, file_name="articles.zip", mime="application/zip")
 
         st.markdown("**Individual downloads**")
         for r in ok:
             safe_name = (r["doi"] or r["pmcid"] or r["pmid"] or r["input"]).replace("/", "_")
+            mime = "application/pdf" if r["file_ext"] == "pdf" else "application/xml"
             st.download_button(
-                label=f"{safe_name}.pdf ({r['source']})",
+                label=f"{safe_name}.{r['file_ext']} ({r['source']})",
                 data=r["pdf_bytes"],
-                file_name=f"{safe_name}.pdf",
-                mime="application/pdf",
+                file_name=f"{safe_name}.{r['file_ext']}",
+                mime=mime,
                 key=f"dl_{safe_name}",
             )
