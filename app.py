@@ -271,16 +271,28 @@ if run:
         st.warning("Paste at least one ID.")
     else:
         st.session_state.results = []
+        total = len(ids)
+        status_box = st.empty()
         progress = st.progress(0, text="Starting...")
+        downloaded_count = 0
         for i, rid in enumerate(ids):
-            progress.progress(i / len(ids), text=f"Processing {rid} ({i + 1}/{len(ids)})")
-            st.session_state.results.append(process_id(rid, email))
+            progress.progress(i / total, text=f"Processing {rid} ({i + 1}/{total})")
+            res = process_id(rid, email)
+            st.session_state.results.append(res)
+            if res["status"] == "Downloaded":
+                downloaded_count += 1
+            status_box.metric("Downloaded", f"{downloaded_count} / {total}")
         progress.progress(1.0, text="Done")
 
 if st.session_state.results:
     results = st.session_state.results
     ok = [r for r in results if r["status"] == "Downloaded"]
-    st.subheader(f"Results: {len(ok)}/{len(results)} downloaded")
+    total = len(results)
+    st.subheader(f"Results: {len(ok)}/{total} downloaded")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total requested", total)
+    c2.metric("Downloaded", len(ok))
+    c3.metric("Failed", total - len(ok))
 
     table_rows = [{
         "Input": r["input"],
